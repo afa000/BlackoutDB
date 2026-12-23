@@ -56,6 +56,8 @@ struct MemoryDisk {
   bool unsynced_changes = false;
   bool fail_writes = false;  // Writes store half of the data, then report a full disk.
   bool fail_syncs = false;
+  std::size_t reads = 0;
+  std::size_t writes = 0;
 };
 
 class MemoryFile final : public File {
@@ -63,6 +65,7 @@ class MemoryFile final : public File {
   explicit MemoryFile(std::shared_ptr<MemoryDisk> disk) : disk_(std::move(disk)) {}
 
   std::size_t read_at(std::uint64_t offset, std::span<std::byte> out) const override {
+    ++disk_->reads;
     if (offset >= disk_->data.size()) return 0;
     const auto available = std::span(disk_->data).subspan(offset);
     const std::size_t n = std::min(available.size(), out.size());
@@ -71,6 +74,7 @@ class MemoryFile final : public File {
   }
 
   void write_at(std::uint64_t offset, std::span<const std::byte> data) override {
+    ++disk_->writes;
     const auto stored = disk_->fail_writes ? data.first(data.size() / 2) : data;
     disk_->data.resize(std::max<std::size_t>(disk_->data.size(), offset + stored.size()));
     std::ranges::copy(stored, disk_->data.begin() + static_cast<std::ptrdiff_t>(offset));

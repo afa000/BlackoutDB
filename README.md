@@ -8,7 +8,8 @@ every write that was not synced. BlackoutDB sends all disk access through one
 [interface](src/file.h), so a simulated disk can take the place of the real one, cut the power during
 any operation, and check what the engine recovers.
 
-**Status: early development.** The log, recovery and simulator work. All data is still kept in memory.
+**Status: early development.** The crash-safe store keeps all its data in memory. A B+ tree that keeps
+data on disk also works, but is not crash-safe yet. Joining the two is the next step.
 
 ## The simulator
 
@@ -71,6 +72,8 @@ took it for someone else's file and would have refused to open it forever.
 
 ## How the engine works
 
+### The crash-safe store
+
 [`Store`](src/store.h) keeps every value in memory and appends each change to a [`Log`](src/log.h).
 `put` returns only after the change is synced. Opening the store replays the log, stops at the first
 incomplete or damaged record, and removes everything from there on.
@@ -81,6 +84,26 @@ Current limits:
 - One process, one thread, one change at a time.
 - If a record in the middle of the log is damaged, the intact records after it are discarded too. The
   store reports how many bytes it discarded, but it cannot tell damage from an interrupted write.
+
+### The B+ tree
+
+[`BTree`](src/btree.h) is a sorted map kept in 4 KB pages, for data larger than memory.
+
+- [Pages](src/node.h) hold entries of any size up to 1,000 bytes. A sorted list of small slots points to
+  the entries, so a page can be searched with binary search.
+- The [buffer pool](src/buffer_pool.h) keeps a fixed number of pages in memory, evicts the least
+  recently used one, and verifies a checksum whenever it reads a page.
+- Full pages split. Pages less than half full merge with a neighbor if both fit in one page, and
+  freed pages are used again.
+
+One million entries of 116 bytes make a tree four levels tall and a 164 MB file. Building it and
+reading it back used 4 MB of page memory.
+
+The tests run 160,000 random operations on trees with as few as four pages in memory. They compare
+every tree with a `std::map` and regularly check all of its structural rules.
+
+**It is not crash-safe yet:** a power failure can leave its file half written. The simulator does not
+test it yet, for that reason.
 
 ## Build and test
 
@@ -108,6 +131,6 @@ operation 3 of the second run.
 - [x] File layer: positioned reads and writes, explicit sync, errors reported to the caller
 - [x] Append-only log with checksums and recovery, and a small key-value store on top
 - [x] Power-loss simulator, checked against deliberately introduced bugs
-- [ ] Pages, buffer pool and B+ tree
-- [ ] Transactions and checkpoints
+- [x] Pages, buffer pool and B+ tree
+- [ ] Transactions and checkpoints, making the B+ tree crash-safe
 - [ ] Group commit and benchmarks
