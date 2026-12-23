@@ -1,0 +1,108 @@
+#include "log.h"
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "crc32c.h"
+#include "encoding.h"
+
+namespace blackout {
+namespace {
+
+constexpr std::string_view kMagic = "BLKOUT01";
+constexpr std::size_t kChecksumSize = 4;
+constexpr std::size_t kRecordHeaderSize = kChecksumSize + 4;
+
+}  // namespace
+
+Log::Log(std::unique_ptr<File> file, const RecordHandler& on_record) : file_(std::move(file)) {
+  create_or_check_header();
+  recover(on_record);
+}
+
+void Log::create_or_check_header() {
+  const auto magic = std::as_bytes(std::span(kMagic));
+  std::array<std::byte, kMagic.size()> found{};
+  const std::size_t length = file_->read_at(0, found);
+  if (length == magic.size() && std::ranges::equal(found, magic)) return;
+
+  // A blackout while the log was being created can leave part of the header, with zeros where data
+  // never arrived. No record existed yet, so it is safe to start again. Anything else is a file we
+  // did not write, and recovery must not cut it short.
+  bool interrupted_creation = file_->size() <= magic.size();
+  for (std::size_t i = 0; i < length; ++i) {
+    if (found[i] != magic[i] && found[i] != std::byte{0}) interrupted_creation = false;
+  }
+  if (!interrupted_creation) throw std::runtime_error("not a BlackoutDB log");
+
+  file_->write_at(0, magic);  // recover() syncs this before any record can be added.
+}
+
+void Log::recover(const RecordHandler& on_record) {
+  const std::uint64_t file_size = file_->size();
+  end_ = kMagic.size();
+
+  std::vector<std::byte> record;
+  while (file_size - end_ >= kRecordHeaderSize) {
+    record.resize(kRecordHeaderSize);
+    if (file_->read_at(end_, record) != record.size()) break;
+    const std::uint32_t checksum = read_u32(std::span(record).first<4>());
+    const std::uint32_t length = read_u32(std::span(record).subspan<4, 4>());
+
+    // The length may be damaged too, so limit how much memory it can make us allocate.
+    if (length > kMaxPayload) break;
+    record.resize(kRecordHeaderSize + length);
+    if (file_->read_at(end_, record) != record.size()) break;
+    if (crc32c(std::span(record).subspan(kChecksumSize)) != checksum) break;
+
+    on_record(std::span(record).subspan(kRecordHeaderSize));
+    end_ += record.size();
+  }
+
+  // Remove the rest instead of just writing over it. Otherwise an intact old record sitting beyond
+  // the damaged one could line up with the end of a new record and come back to life.
+  discarded_bytes_ = file_size - end_;
+  if (discarded_bytes_ > 0) file_->truncate(end_);
+
+  // Always sync, even if nothing was removed. The records just read may exist only in the operating
+  // system's memory, if the last process died before syncing them. The caller is about to rely on
+  // them, so they have to be safe first.
+  file_->sync();
+}
+
+void Log::require_healthy() const {
+  if (failed_) throw std::logic_error("log failed earlier; open it again to recover");
+}
+
+void Log::append(std::span<const std::byte> payload) {
+  require_healthy();
+  if (payload.size() > kMaxPayload) throw std::length_error("log record is too large");
+
+  std::vector<std::byte> body;
+  body.reserve(kRecordHeaderSize - kChecksumSize + payload.size());
+  append_u32(body, static_cast<std::uint32_t>(payload.size()));
+  body.insert(body.end(), payload.begin(), payload.end());
+
+  std::vector<std::byte> record;
+  record.reserve(kChecksumSize + body.size());
+  append_u32(record, crc32c(body));
+  record.insert(record.end(), body.begin(), body.end());
+
+  failed_ = true;  // Stays set if the write throws.
+  file_->write_at(end_, record);
+  failed_ = false;
+  end_ += record.size();
+}
+
+void Log::sync() {
+  require_healthy();
+  failed_ = true;
+  file_->sync();
+  failed_ = false;
+}
+
+}  // namespace blackout

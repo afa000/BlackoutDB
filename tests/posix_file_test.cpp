@@ -1,19 +1,18 @@
 #include "posix_file.h"
 
 #include <gtest/gtest.h>
-#include <stdlib.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
-#include <vector>
+
+#include "test_util.h"
 
 namespace blackout {
 namespace {
@@ -22,8 +21,6 @@ namespace fs = std::filesystem;
 
 static_assert(!std::is_copy_constructible_v<PosixFile>);
 static_assert(!std::is_copy_assignable_v<PosixFile>);
-
-std::span<const std::byte> bytes(std::string_view text) { return std::as_bytes(std::span(text)); }
 
 std::string read(const File& file, std::uint64_t offset, std::size_t length) {
   std::string out(length, '?');
@@ -47,18 +44,9 @@ std::ptrdiff_t open_descriptors() {
 
 class PosixFileTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    std::string pattern = (fs::temp_directory_path() / "blackout-XXXXXX").string();
-    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
-    dir_ = pattern;
-  }
-  void TearDown() override {
-    if (!dir_.empty()) fs::remove_all(dir_);
-  }
+  std::filesystem::path path() const { return dir_ / "data"; }
 
-  fs::path path() const { return dir_ / "data"; }
-
-  fs::path dir_;
+  TempDir dir_;
 };
 
 TEST_F(PosixFileTest, NewFileIsEmpty) {
@@ -109,7 +97,7 @@ TEST_F(PosixFileTest, TruncateShrinksAndGrows) {
 }
 
 TEST_F(PosixFileTest, OpenReportsMissingDirectory) {
-  EXPECT_EQ(error_code_of([&] { PosixFile::open(dir_ / "missing" / "data"); }), ENOENT);
+  EXPECT_EQ(error_code_of([&] { PosixFile::open(dir_ / "missing/data"); }), ENOENT);
 }
 
 TEST_F(PosixFileTest, WriteReportsFullDisk) {
