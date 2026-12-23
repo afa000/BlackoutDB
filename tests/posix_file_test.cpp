@@ -100,6 +100,18 @@ TEST_F(PosixFileTest, OpenReportsMissingDirectory) {
   EXPECT_EQ(error_code_of([&] { PosixFile::open(dir_ / "missing/data"); }), ENOENT);
 }
 
+TEST_F(PosixFileTest, DirectoryOpensFilesByName) {
+  PosixDirectory directory(dir_.path());
+  directory.open("data")->write_at(0, bytes("x"));
+  directory.sync();
+  EXPECT_EQ(read(*directory.open("data"), 0, 10), "x");
+  EXPECT_EQ(read(PosixFile::open(path()), 0, 10), "x");
+}
+
+TEST_F(PosixFileTest, DirectoryMustExist) {
+  EXPECT_EQ(error_code_of([&] { PosixDirectory(dir_ / "missing"); }), ENOENT);
+}
+
 TEST_F(PosixFileTest, WriteReportsFullDisk) {
   // Linux provides /dev/full, a device on which every write fails with "no space left".
   PosixFile file = PosixFile::open("/dev/full");

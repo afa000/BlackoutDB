@@ -22,9 +22,10 @@ struct OpenLog {
 
 OpenLog open(const std::shared_ptr<MemoryDisk>& disk) {
   OpenLog result;
-  result.log = std::make_unique<Log>(
-      std::make_unique<MemoryFile>(disk),
-      [&](std::span<const std::byte> payload) { result.recovered.push_back(text(payload)); });
+  MemoryDirectory directory(disk);
+  result.log = std::make_unique<Log>(directory, "log", [&](std::span<const std::byte> payload) {
+    result.recovered.push_back(text(payload));
+  });
   return result;
 }
 
@@ -140,7 +141,8 @@ TEST(LogTest, RecoverySyncsRecordsTheLastProcessDidNot) {
 }
 
 TEST(LogTest, RestartsAnInterruptedCreation) {
-  for (const std::string& partial : {std::string("BLK"), std::string("BLKO\0\0\0\0", 8)}) {
+  for (const std::string& partial :
+       {std::string("BLK"), std::string("BLKO\0\0\0\0", 8), std::string("garbage!")}) {
     const auto disk = std::make_shared<MemoryDisk>();
     disk->data.assign(bytes(partial).begin(), bytes(partial).end());
     open(disk).log->append(bytes("works"));
@@ -149,7 +151,7 @@ TEST(LogTest, RestartsAnInterruptedCreation) {
 }
 
 TEST(LogTest, RefusesAndPreservesOtherFiles) {
-  for (const std::string& other : {std::string("hi"), std::string("a file that is not ours"),
+  for (const std::string& other : {std::string("a file that is not ours"),
                                    std::string("BLKOUT99 newer version"), std::string(100, '\0')}) {
     const auto disk = std::make_shared<MemoryDisk>();
     disk->data.assign(bytes(other).begin(), bytes(other).end());

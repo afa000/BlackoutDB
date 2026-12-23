@@ -1,18 +1,75 @@
 # BlackoutDB
 
-A small storage engine in C++20, built to be tested against simulated power loss.
-
-**Status: early development.** There is a small key-value store that recovers from its log. It has not been
-tested against simulated power loss yet.
-
-## The goal
+A small key-value storage engine in C++20, tested by cutting the power at every step.
 
 Killing a program does not test what happens when the power goes out. The operating system survives
-the kill and still writes the program's data to disk. BlackoutDB sends all disk access through one
-interface, [`File`](src/file.h), so that a simulated disk can take the place of the real one, cut the
-power at any operation, and check what the database recovers.
+the kill and still writes the program's data to disk. A real power failure can lose, reorder or tear
+every write that was not synced. BlackoutDB sends all disk access through one
+[interface](src/file.h), so a simulated disk can take the place of the real one, cut the power during
+any operation, and check what the engine recovers.
 
-## How it works today
+**Status: early development.** The log, recovery and simulator work. All data is still kept in memory.
+
+## The simulator
+
+For each random workload, the [search](sim/crash_search.h) crashes the engine during every disk
+operation. It restarts, and then crashes it again during every operation of the next run, including
+recovery itself. Each crash is tried both as a power failure and as a killed process. After every
+restart it checks one rule:
+
+> The recovered data must match some moment in the history of changes, no older than the last
+> confirmed change. Whatever was recovered counts as confirmed from then on.
+
+Searching 2,000 seeds covers 2.3 million scenarios with 6.9 million crashes, and takes about 50
+seconds on an i7-12700K. No failures are known.
+
+### Can it find bugs?
+
+[`scripts/planted_bugs.py`](scripts/planted_bugs.py) breaks the engine in one way at a time and lets
+only the simulator look for the problem:
+
+| Planted bug | First scenario that exposes it |
+|---|---|
+| Confirm a put without syncing the log | `replay store 1` |
+| Confirm a remove without syncing the log | `replay store 2 1p 6p` |
+| Never sync the folder after creating the file | `replay log 0` |
+| Ignore checksums during recovery | `replay log 0 6p 5p` |
+| Leave the length out of the checksum | `replay log 0 6p 5p` |
+| Leave damaged records in place after recovery | `replay log 1 7p 3k` |
+| Do not sync at the end of recovery | `replay log 0 1p 5p` |
+| Sync before removing damaged records, not after | `replay log 1 7p 5p` |
+| Refuse to open a log whose creation was interrupted | `replay log 0 1k 2p` |
+
+The last one was a real bug. The first search found it in code that passed all 36 tests written
+before the simulator:
+
+```text
+run 2
+  1. create log
+  2. sync directory
+  3. write log at 0, 8 bytes
+  4. sync log   <-- CRASH
+power lost
+  unsynced write at 0: only its bytes 6 to 6 survived
+run 3
+  1. sync directory
+
+FAILED: the engine stopped with an error: not a BlackoutDB log
+```
+
+The file had grown to its new size, but held garbage where the header should have been. The engine
+took it for someone else's file and would have refused to open it forever.
+
+### What it does not prove
+
+- It covers the failures it models: lost, torn and reordered writes, and lost file names. It does not
+  model synced data going bad later, or a sync that reports an error.
+- If a drive reports a sync as finished when it is not, data can be lost. One of the tests confirms
+  that the search notices this.
+- The simulated disk replaces the code that calls Linux, so that code has only ordinary tests.
+- It is a search over many small workloads, not a proof.
+
+## How the engine works
 
 [`Store`](src/store.h) keeps every value in memory and appends each change to a [`Log`](src/log.h).
 `put` returns only after the change is synced. Opening the store replays the log, stops at the first
@@ -25,23 +82,32 @@ Current limits:
 - If a record in the middle of the log is damaged, the intact records after it are discarded too. The
   store reports how many bytes it discarded, but it cannot tell damage from an interrupted write.
 
-## Roadmap
-
-- [x] File layer: positioned reads and writes, explicit sync, errors reported to the caller
-- [x] Append-only log with checksums and recovery, and a small key-value store on top
-- [ ] Power-loss simulator, checked against deliberately introduced bugs
-- [ ] Pages, buffer pool and B+ tree
-- [ ] Transactions and checkpoints
-- [ ] Group commit and benchmarks
-
 ## Build and test
 
 Requires Linux (or WSL). On Ubuntu 24.04:
 
 ```bash
 sudo apt install build-essential clang cmake ninja-build libgtest-dev
-scripts/test.sh
+scripts/test.sh            # builds and tests three configurations at the same time
+scripts/planted_bugs.py    # checks that the simulator finds planted bugs
 ```
 
-This builds and tests three configurations at the same time: GCC and Clang with AddressSanitizer and
-UndefinedBehaviorSanitizer, and an optimized GCC build.
+The three configurations are GCC and Clang with AddressSanitizer and UndefinedBehaviorSanitizer, and
+an optimized GCC build. To run the search yourself, or see one scenario step by step:
+
+```bash
+~/.cache/blackoutdb/release/blackout_sim 2000
+~/.cache/blackoutdb/release/blackout_sim replay log 1 7p 3k
+```
+
+`7p` cuts the power during operation 7 of the first run. `3k` then kills only the process during
+operation 3 of the second run.
+
+## Roadmap
+
+- [x] File layer: positioned reads and writes, explicit sync, errors reported to the caller
+- [x] Append-only log with checksums and recovery, and a small key-value store on top
+- [x] Power-loss simulator, checked against deliberately introduced bugs
+- [ ] Pages, buffer pool and B+ tree
+- [ ] Transactions and checkpoints
+- [ ] Group commit and benchmarks

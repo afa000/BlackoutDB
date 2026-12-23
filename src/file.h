@@ -2,12 +2,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <string_view>
 
 namespace blackout {
 
-// Every disk access in BlackoutDB goes through this interface. PosixFile implements it with a real
-// file. The power-loss simulator will implement it in memory and decide what survives a blackout.
+// Every disk access in BlackoutDB goes through File and Directory. posix_file.h implements them
+// with real files. The simulator in sim/ implements them in memory and decides what survives a
+// blackout.
 //
 // Failures are reported by throwing std::system_error.
 class File {
@@ -28,6 +31,19 @@ class File {
 
   virtual void truncate(std::uint64_t size) = 0;
   virtual std::uint64_t size() const = 0;
+};
+
+// A folder of files.
+class Directory {
+ public:
+  virtual ~Directory() = default;
+
+  // Opens a file, creating it if it does not exist. A new file's name is NOT safe from a power
+  // failure until sync() returns: the whole file can vanish, even if its contents were synced.
+  virtual std::unique_ptr<File> open(std::string_view name) = 0;
+
+  // Waits until the names of all files created so far are on the storage device.
+  virtual void sync() = 0;
 };
 
 }  // namespace blackout

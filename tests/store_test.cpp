@@ -20,11 +20,13 @@ namespace blackout {
 namespace {
 
 std::unique_ptr<Store> open(const std::shared_ptr<MemoryDisk>& disk) {
-  return std::make_unique<Store>(std::make_unique<MemoryFile>(disk));
+  MemoryDirectory directory(disk);
+  return std::make_unique<Store>(directory, "store");
 }
 
-std::unique_ptr<Store> open(const std::filesystem::path& path) {
-  return std::make_unique<Store>(std::make_unique<PosixFile>(PosixFile::open(path)));
+std::unique_ptr<Store> open(const TempDir& dir) {
+  PosixDirectory directory(dir.path());
+  return std::make_unique<Store>(directory, "store");
 }
 
 TEST(StoreTest, PutGetAndRemove) {
@@ -77,7 +79,8 @@ TEST(StoreTest, RefusesRecordsItCannotRead) {
   for (const std::vector<std::byte>& record :
        {std::vector<std::byte>{}, std::vector{std::byte{9}}, bad_key_length}) {
     const auto disk = std::make_shared<MemoryDisk>();
-    Log(std::make_unique<MemoryFile>(disk), [](auto) {}).append(record);
+    MemoryDirectory directory(disk);
+    Log(directory, "store", [](auto) {}).append(record);
     EXPECT_THROW(open(disk), std::runtime_error);
   }
 }
@@ -109,8 +112,8 @@ TEST(StoreTest, MatchesAReferenceMapAcrossRestarts) {
 
 TEST(StoreTest, SurvivesRestartOnARealFile) {
   const TempDir dir;
-  open(dir / "store")->put("city", "Hartford");
-  EXPECT_EQ(open(dir / "store")->get("city"), "Hartford");
+  open(dir)->put("city", "Hartford");
+  EXPECT_EQ(open(dir)->get("city"), "Hartford");
 }
 
 // This does NOT test power loss: the operating system survives and still writes the data to disk.
@@ -120,7 +123,7 @@ TEST(StoreTest, SurvivesItsProcessBeingKilled) {
   const pid_t child = ::fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
-    const auto store = open(dir / "store");
+    const auto store = open(dir);
     store->put("a", "1");
     store->put("b", "2");
     std::raise(SIGKILL);
@@ -130,7 +133,7 @@ TEST(StoreTest, SurvivesItsProcessBeingKilled) {
   ASSERT_TRUE(WIFSIGNALED(status));
   ASSERT_EQ(WTERMSIG(status), SIGKILL);
 
-  const auto store = open(dir / "store");
+  const auto store = open(dir);
   EXPECT_EQ(store->get("a"), "1");
   EXPECT_EQ(store->get("b"), "2");
 }

@@ -30,18 +30,7 @@ off_t to_off_t(std::uint64_t value) {
 PosixFile PosixFile::open(const std::filesystem::path& path) {
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (fd < 0) throw_errno("open " + path.string());
-  PosixFile file(fd);  // From here on, the descriptor is closed even if something below throws.
-
-  // A new file's name is stored in its directory. Unless the directory is synced too, a power
-  // failure can remove the whole file even after its contents were synced. This runs on every open
-  // because an earlier process may have died between creating the file and syncing the directory.
-  const std::filesystem::path parent = path.has_parent_path() ? path.parent_path() : ".";
-  const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dir_fd < 0) throw_errno("open directory " + parent.string());
-  PosixFile directory(dir_fd);
-  directory.sync();
-
-  return file;
+  return PosixFile(fd);
 }
 
 PosixFile::~PosixFile() {
@@ -103,5 +92,16 @@ std::uint64_t PosixFile::size() const {
   if (::fstat(fd_, &info) != 0) throw_errno("stat");
   return static_cast<std::uint64_t>(info.st_size);
 }
+
+PosixDirectory::PosixDirectory(const std::filesystem::path& path)
+    : path_(path), handle_(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
+  if (handle_.fd_ < 0) throw_errno("open directory " + path.string());
+}
+
+std::unique_ptr<File> PosixDirectory::open(std::string_view name) {
+  return std::make_unique<PosixFile>(PosixFile::open(path_ / name));
+}
+
+void PosixDirectory::sync() { handle_.sync(); }
 
 }  // namespace blackout

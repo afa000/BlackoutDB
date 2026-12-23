@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string_view>
 
 #include "file.h"
 
@@ -22,11 +23,13 @@ class Log {
 
   static constexpr std::size_t kMaxPayload = 16 * 1024 * 1024;
 
-  // Opens the log and recovers it: passes each intact record to `on_record`, oldest first, stops at
-  // the first record that is incomplete or damaged, and removes everything from there on.
+  // Opens or creates the log and recovers it: passes each intact record to `on_record`, oldest
+  // first, stops at the first record that is incomplete or damaged, and removes everything from
+  // there on.
   //
-  // Throws std::runtime_error, leaving the file unchanged, if it is not a BlackoutDB log.
-  Log(std::unique_ptr<File> file, const RecordHandler& on_record);
+  // Throws std::runtime_error, leaving the file unchanged, if it is not a BlackoutDB log. A file of
+  // 8 bytes or less is treated as a log whose creation was interrupted, and is started again.
+  Log(Directory& directory, std::string_view name, const RecordHandler& on_record);
 
   // Adds a record. It is NOT safe from a power failure until sync() returns.
   //

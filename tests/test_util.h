@@ -42,6 +42,7 @@ class TempDir {
   TempDir(const TempDir&) = delete;
   TempDir& operator=(const TempDir&) = delete;
 
+  const std::filesystem::path& path() const { return path_; }
   std::filesystem::path operator/(std::string_view name) const { return path_ / name; }
 
  private:
@@ -88,6 +89,20 @@ class MemoryFile final : public File {
   }
 
   std::uint64_t size() const override { return disk_->data.size(); }
+
+ private:
+  std::shared_ptr<MemoryDisk> disk_;
+};
+
+// A directory in which every name refers to the same MemoryDisk.
+class MemoryDirectory final : public Directory {
+ public:
+  explicit MemoryDirectory(std::shared_ptr<MemoryDisk> disk) : disk_(std::move(disk)) {}
+
+  std::unique_ptr<File> open(std::string_view) override {
+    return std::make_unique<MemoryFile>(disk_);
+  }
+  void sync() override {}
 
  private:
   std::shared_ptr<MemoryDisk> disk_;

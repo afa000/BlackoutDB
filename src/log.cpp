@@ -4,7 +4,6 @@
 #include <array>
 #include <stdexcept>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "crc32c.h"
@@ -19,7 +18,10 @@ constexpr std::size_t kRecordHeaderSize = kChecksumSize + 4;
 
 }  // namespace
 
-Log::Log(std::unique_ptr<File> file, const RecordHandler& on_record) : file_(std::move(file)) {
+Log::Log(Directory& directory, std::string_view name, const RecordHandler& on_record)
+    : file_(directory.open(name)) {
+  // Even if the file already existed: an earlier process may have died before syncing its name.
+  directory.sync();
   create_or_check_header();
   recover(on_record);
 }
@@ -30,14 +32,10 @@ void Log::create_or_check_header() {
   const std::size_t length = file_->read_at(0, found);
   if (length == magic.size() && std::ranges::equal(found, magic)) return;
 
-  // A blackout while the log was being created can leave part of the header, with zeros where data
-  // never arrived. No record existed yet, so it is safe to start again. Anything else is a file we
-  // did not write, and recovery must not cut it short.
-  bool interrupted_creation = file_->size() <= magic.size();
-  for (std::size_t i = 0; i < length; ++i) {
-    if (found[i] != magic[i] && found[i] != std::byte{0}) interrupted_creation = false;
-  }
-  if (!interrupted_creation) throw std::runtime_error("not a BlackoutDB log");
+  // A blackout while the log was being created can leave anything in place of the header, but no
+  // record existed yet, so it is safe to start again. A longer file with the wrong header is not
+  // ours, and recovery must not cut it short.
+  if (file_->size() > magic.size()) throw std::runtime_error("not a BlackoutDB log");
 
   file_->write_at(0, magic);  // recover() syncs this before any record can be added.
 }

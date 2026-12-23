@@ -23,15 +23,27 @@ add_library(blackout
 )
 target_include_directories(blackout PUBLIC src)
 
+add_library(blackout_simulation
+  sim/crash_search.cpp
+  sim/sim_disk.cpp
+)
+target_include_directories(blackout_simulation PUBLIC sim)
+target_link_libraries(blackout_simulation PUBLIC blackout)
+
+add_executable(blackout_sim tools/blackout_sim.cpp)
+target_link_libraries(blackout_sim PRIVATE blackout_simulation)
+
 enable_testing()
 find_package(GTest REQUIRED)
 include(GoogleTest)
 
 add_executable(blackout_tests
+  tests/crash_search_test.cpp
   tests/crc32c_test.cpp
   tests/log_test.cpp
   tests/posix_file_test.cpp
+  tests/sim_disk_test.cpp
   tests/store_test.cpp
 )
-target_link_libraries(blackout_tests PRIVATE blackout GTest::gtest_main)
+target_link_libraries(blackout_tests PRIVATE blackout_simulation GTest::gtest_main)
 gtest_discover_tests(blackout_tests)

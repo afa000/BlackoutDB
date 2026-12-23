@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <functional>
 #include <map>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,7 +19,8 @@ namespace blackout {
 // a time. Not safe to use from several threads at once.
 class Store {
  public:
-  explicit Store(std::unique_ptr<File> file);
+  // Opens or creates the store kept in the file `name`.
+  Store(Directory& directory, std::string_view name);
 
   std::optional<std::string> get(std::string_view key) const;
 

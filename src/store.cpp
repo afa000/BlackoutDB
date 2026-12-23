@@ -1,7 +1,6 @@
 #include "store.h"
 
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 #include "encoding.h"
@@ -25,8 +24,8 @@ void append_text(std::vector<std::byte>& out, std::string_view text) {
 
 }  // namespace
 
-Store::Store(std::unique_ptr<File> file)
-    : log_(std::move(file), [this](std::span<const std::byte> record) { apply(record); }) {}
+Store::Store(Directory& directory, std::string_view name)
+    : log_(directory, name, [this](std::span<const std::byte> record) { apply(record); }) {}
 
 std::optional<std::string> Store::get(std::string_view key) const {
   const auto found = values_.find(key);
