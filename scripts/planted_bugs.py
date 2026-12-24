@@ -16,7 +16,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SEEDS = "50"
+COPIES = min(4, os.cpu_count() or 1)  # How many bugs to check at the same time.
+# Divides the cores among the copies. If each build used all of them, memory could run out.
+BUILD_JOBS = str(max(1, (os.cpu_count() or 1) // COPIES))
 LOG, STORE = "src/log.cpp", "src/store.cpp"
+PAGES, POOL = "src/page_file.cpp", "src/buffer_pool.cpp"
 PUT_END = "  log_.append(record);\n  log_.sync();\n  apply(record);\n}"
 REMOVE_END = "  log_.append(record);\n  log_.sync();\n  apply(record);\n  return true;"
 
@@ -44,6 +48,30 @@ BUGS = [
       (LOG, "  file_->sync();\n}\n\nvoid Log::require_healthy", "}\n\nvoid Log::require_healthy")]),
     ("Refuse to open a log whose creation was interrupted",
      [(LOG, "if (file_->size() > magic.size()) throw", "if (file_->size() > 0) throw")]),
+    ("Tree: confirm a transaction without syncing the log",
+     [(PAGES, "  log_.sync();\n", "")]),
+    ("Tree: clear the log before the main file is synced",
+     [(PAGES, "  file_->sync();\n", "")]),
+    ("Tree: do not sync after clearing the log",
+     [(LOG, "  file_->sync();\n  failed_ = false;\n}\n\n}  // namespace", "  failed_ = false;\n}\n\n}  // namespace")]),
+    ("Tree: during recovery, write pages before the log is synced",
+     [(PAGES, ".assign(page.begin(), page.end());\n", ".assign(page.begin(), page.end());\n"
+       "write(read_u32(record.first<kIdSize>()), "
+       "std::span(recovered[read_u32(record.first<kIdSize>())]).first<kPageSize>());\n")]),
+    ("Tree: create the main file after syncing the folder",
+     [("src/page_file.h", "  std::unique_ptr<File> file_;\n  Log log_;\n",
+       "  Log log_;\n  std::unique_ptr<File> file_;\n")]),
+    ("Tree: write uncommitted pages to the main file",
+     [(POOL, "  if (!empty_.empty()) return empty_.front();\n",
+       "  for (const std::size_t f : changed_) file_.write(frames_[f].id, bytes(f));\n"
+       "  if (!empty_.empty()) return empty_.front();\n")]),
+    ("Tree: leave page 0 out of the log",
+     [(POOL, "for (const std::size_t frame : changed_) pages.emplace",
+       "for (const std::size_t frame : changed_) if (frames_[frame].id != 0) pages.emplace")]),
+    ("Tree: forget pages in memory during a checkpoint",
+     [(POOL, "    if (frames_[frame].unwritten) write(frame);\n  }", "  }")]),
+    ("Tree: undo a transaction with an outdated page",
+     [(POOL, "    if (f.unwritten) {\n      std::swap", "    if (false) {\n      std::swap")]),
 ]
 
 
@@ -62,7 +90,8 @@ def check(bug):
         env = {**os.environ, "HOME": folder}
         for command in (
             ["cmake", "--preset", "release", "-DCMAKE_COMPILE_WARNING_AS_ERROR=OFF"],
-            ["cmake", "--build", "--preset", "release", "--target", "blackout_sim"],
+            ["cmake", "--build", "--preset", "release", "--target", "blackout_sim",
+             "--parallel", BUILD_JOBS],
         ):
             build = subprocess.run(command, cwd=copy, env=env, capture_output=True, text=True)
             if build.returncode != 0:
@@ -80,7 +109,7 @@ def check(bug):
 
 
 def main():
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(max_workers=COPIES) as pool:
         results = list(pool.map(check, BUGS))
     print("| Planted bug | First scenario that exposes it |\n|---|---|")
     for description, outcome in results:

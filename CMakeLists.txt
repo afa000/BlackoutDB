@@ -22,6 +22,7 @@ add_library(blackout
   src/crc32c.cpp
   src/log.cpp
   src/node.cpp
+  src/page_file.cpp
   src/posix_file.cpp
   src/store.cpp
 )
@@ -35,7 +36,8 @@ target_include_directories(blackout_simulation PUBLIC sim)
 target_link_libraries(blackout_simulation PUBLIC blackout)
 
 add_executable(blackout_sim tools/blackout_sim.cpp)
-target_link_libraries(blackout_sim PRIVATE blackout_simulation)
+find_package(Threads REQUIRED)
+target_link_libraries(blackout_sim PRIVATE blackout_simulation Threads::Threads)
 
 enable_testing()
 find_package(GTest REQUIRED)
@@ -48,6 +50,7 @@ add_executable(blackout_tests
   tests/crc32c_test.cpp
   tests/log_test.cpp
   tests/node_test.cpp
+  tests/page_file_test.cpp
   tests/posix_file_test.cpp
   tests/sim_disk_test.cpp
   tests/store_test.cpp

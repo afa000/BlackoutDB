@@ -8,12 +8,16 @@ namespace {
 class CrashSearchTest : public ::testing::TestWithParam<Workload> {};
 
 INSTANTIATE_TEST_SUITE_P(Workloads, CrashSearchTest,
-                         ::testing::Values(Workload::kLog, Workload::kStore), [](const auto& test) {
-                           return test.param == Workload::kLog ? "Log" : "Store";
+                         ::testing::Values(Workload::kLog, Workload::kStore, Workload::kTree),
+                         [](const auto& test) {
+                           return test.param == Workload::kLog     ? "Log"
+                                  : test.param == Workload::kStore ? "Store"
+                                                                   : "Tree";
                          });
 
 TEST_P(CrashSearchTest, NoConfirmedDataIsLost) {
-  const Report report = search(GetParam(), 0, 20);
+  // Each tree scenario does far more work, so try fewer of them. blackout_sim tries more.
+  const Report report = search(GetParam(), 0, GetParam() == Workload::kTree ? 4 : 20);
   EXPECT_GT(report.scenarios, 1000u);
   if (report.failure) {
     const Result result = run(*report.failure, true);

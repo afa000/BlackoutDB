@@ -7,6 +7,7 @@
 #include <span>
 #include <utility>
 
+#include "btree.h"
 #include "log.h"
 #include "store.h"
 
@@ -25,7 +26,11 @@ std::string describe(const std::vector<std::string>& records) {
 
 std::string describe(const std::map<std::string, std::string>& values) {
   std::string out = "{";
-  for (const auto& [key, value] : values) out += " " + key + "=" + value;
+  for (const auto& [key, value] : values) {
+    // Shows only the start of long keys and values. That is enough to tell them apart.
+    out += " " + key.substr(0, 1) + "=" + value.substr(0, 4);
+    if (value.size() > 4) out += "+" + std::to_string(value.size() - 4);
+  }
   return out + " }";
 }
 
@@ -60,9 +65,11 @@ class Expected {
 // Makes up the work. Every value is different, so old data that reappears is always recognized.
 class Work {
  public:
-  explicit Work(std::uint64_t seed) : random_(seed), steps_(1 + seed % 5) {}
+  explicit Work(std::uint64_t seed)
+      : random_(seed), steps_(1 + seed % 5), key_size_(seed % 2 == 0 ? 1 : 900) {}
 
   std::uint64_t steps() const { return steps_; }
+  std::size_t key_size() const { return key_size_; }  // Used only for trees.
   std::uint64_t below(std::uint64_t limit) { return random_() % limit; }
 
   // Mostly the same length, because equal sizes let old and new records line up exactly.
@@ -75,6 +82,7 @@ class Work {
  private:
   std::mt19937_64 random_;
   std::uint64_t steps_;
+  std::size_t key_size_;
   std::uint64_t values_ = 0;
 };
 
@@ -139,6 +147,66 @@ struct StoreRun {
   Store store_;
 };
 
+// Large entries make a few keys fill several pages. With long keys, inner pages fill up as well,
+// and the tree becomes three levels tall. With so little memory, pages are evicted all the time,
+// and the small log limit causes a checkpoint every few transactions.
+struct TreeRun {
+  using State = std::map<std::string, std::string>;
+
+  TreeRun(SimDisk& disk, Expected<State>& expected)
+      : disk_(disk), expected_(expected), tree_(disk, "tree", 2, 4 * kPageSize) {
+    const State found = contents();
+    disk.note("  recovered " + describe(found));
+    expected.check_recovered(found);
+    tree_.check();
+  }
+
+  void step(Work& work) {
+    {
+      State next = expected_.latest();
+      BTree::Transaction transaction = tree_.begin();
+      for (std::uint64_t i = 1 + work.below(12); i > 0; --i) {
+        const std::string key(work.key_size(), static_cast<char>('a' + work.below(26)));
+        if (work.below(10) < 7) {
+          std::string value = work.new_value();
+          value.resize(4 + work.below(BTree::kMaxEntrySize - key.size() - 3), '.');
+          transaction.put(key, value);
+          next[key] = value;
+        } else {
+          transaction.remove(key);
+          next.erase(key);
+        }
+      }
+      if (work.below(5) > 0) {
+        disk_.note("  commit " + describe(next));
+        expected_.attempt(next);
+        transaction.commit();
+        expected_.confirm();
+      } else {
+        disk_.note("  undo a transaction");
+      }
+    }
+    const State found = contents();
+    if (found != expected_.latest()) {
+      throw Violation{"without a crash, the tree contains " + describe(found) + "\nbut expected " +
+                      describe(expected_.latest())};
+    }
+  }
+
+  State contents() const {
+    State found;
+    tree_.scan("", [&](std::string_view key, std::string_view value) {
+      found.emplace(key, value);
+      return true;
+    });
+    return found;
+  }
+
+  SimDisk& disk_;
+  Expected<State>& expected_;
+  BTree tree_;
+};
+
 template <typename Run>
 void play(const Scenario& scenario, SimDisk& disk, Result& result) {
   Expected<typename Run::State> expected;
@@ -176,10 +244,16 @@ Result run(const Scenario& scenario, bool with_trace) {
 
   Result result;
   try {
-    if (scenario.workload == Workload::kLog) {
-      play<LogRun>(scenario, disk, result);
-    } else {
-      play<StoreRun>(scenario, disk, result);
+    switch (scenario.workload) {
+      case Workload::kLog:
+        play<LogRun>(scenario, disk, result);
+        break;
+      case Workload::kStore:
+        play<StoreRun>(scenario, disk, result);
+        break;
+      case Workload::kTree:
+        play<TreeRun>(scenario, disk, result);
+        break;
     }
   } catch (const Violation& violation) {
     result.failure = violation.message;

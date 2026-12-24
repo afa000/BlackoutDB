@@ -38,6 +38,12 @@ class Log {
   void append(std::span<const std::byte> payload);
   void sync();
 
+  // Removes all records. When this returns, they cannot come back after a power failure.
+  void clear();
+
+  // Bytes used by the log.
+  std::uint64_t size() const { return end_; }
+
   // Bytes removed during recovery. More than zero means the last write was interrupted or the file
   // was damaged. The log cannot tell which.
   std::uint64_t discarded_bytes() const { return discarded_bytes_; }

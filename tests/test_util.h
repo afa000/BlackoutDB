@@ -98,18 +98,22 @@ class MemoryFile final : public File {
   std::shared_ptr<MemoryDisk> disk_;
 };
 
-// A directory in which every name refers to the same MemoryDisk.
+// A directory in which every name refers to the same MemoryDisk, except that names ending in ".log"
+// can be given one of their own.
 class MemoryDirectory final : public Directory {
  public:
-  explicit MemoryDirectory(std::shared_ptr<MemoryDisk> disk) : disk_(std::move(disk)) {}
+  explicit MemoryDirectory(std::shared_ptr<MemoryDisk> disk) : MemoryDirectory(disk, disk) {}
+  MemoryDirectory(std::shared_ptr<MemoryDisk> disk, std::shared_ptr<MemoryDisk> log)
+      : disk_(std::move(disk)), log_(std::move(log)) {}
 
-  std::unique_ptr<File> open(std::string_view) override {
-    return std::make_unique<MemoryFile>(disk_);
+  std::unique_ptr<File> open(std::string_view name) override {
+    return std::make_unique<MemoryFile>(name.ends_with(".log") ? log_ : disk_);
   }
   void sync() override {}
 
  private:
   std::shared_ptr<MemoryDisk> disk_;
+  std::shared_ptr<MemoryDisk> log_;
 };
 
 }  // namespace blackout

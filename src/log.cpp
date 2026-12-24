@@ -103,4 +103,15 @@ void Log::sync() {
   failed_ = false;
 }
 
+void Log::clear() {
+  require_healthy();
+  failed_ = true;
+  file_->truncate(kMagic.size());
+  end_ = kMagic.size();
+  // Without this sync, a power failure could undo the truncate but keep newer records. The new ones
+  // would then be followed by whichever old records happen to line up with them.
+  file_->sync();
+  failed_ = false;
+}
+
 }  // namespace blackout

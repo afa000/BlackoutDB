@@ -54,6 +54,19 @@ TEST(LogTest, NewLogIsEmptyAndSynced) {
   EXPECT_FALSE(disk->unsynced_changes);
 }
 
+TEST(LogTest, ClearRemovesAllRecords) {
+  const auto disk = disk_with(kRecords);
+  {
+    const OpenLog opened = open(disk);
+    opened.log->clear();
+    EXPECT_EQ(opened.log->size(), 8u);
+    EXPECT_FALSE(disk->unsynced_changes);
+    EXPECT_EQ(text(disk->data), "BLKOUT01");
+    opened.log->append(bytes("new"));
+  }
+  EXPECT_EQ(open(disk).recovered, Records{"new"});
+}
+
 TEST(LogTest, RecoversRecordsInOrder) {
   const auto disk = disk_with(kRecords);
   EXPECT_EQ(open(disk).recovered, kRecords);

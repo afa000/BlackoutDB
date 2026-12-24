@@ -22,45 +22,114 @@ std::string encode_child(PageId id) {
   return {reinterpret_cast<const char*>(data.data()), data.size()};
 }
 
-std::unique_ptr<File> open_tree_file(Directory& directory, std::string_view name) {
-  std::unique_ptr<File> file = directory.open(name);
-  directory.sync();
-  if (file->size() == 0) return file;
-
-  std::string found(kMagic.size(), '\0');
-  file->read_at(kMagicOffset, std::as_writable_bytes(std::span(found)));
-  if (found != kMagic) throw std::runtime_error("not a BlackoutDB tree");
-  return file;
-}
-
-std::size_t checked_capacity(std::size_t capacity) {
-  // A merge or a split needs three pages at the same time.
-  if (capacity < BTree::kMinCapacity) throw std::invalid_argument("too few pages in memory");
-  return capacity;
-}
-
 }  // namespace
 
-BTree::BTree(Directory& directory, std::string_view name, std::size_t capacity)
-    : pool_(open_tree_file(directory, name), checked_capacity(capacity)) {
-  load_meta();
+BTree::BTree(Directory& directory, std::string_view name, std::size_t capacity,
+             std::uint64_t log_limit)
+    : pool_(directory, name, capacity), log_limit_(log_limit) {
+  if (pool_.file_empty()) {
+    meta_ = {.root = 1, .pages = 2};
+    Node(pool_.create(meta_.root).edit()).reset(NodeType::kLeaf, 0);
+    commit();
+  } else {
+    load_meta();
+  }
+}
+
+BTree::Transaction::~Transaction() {
+  if (tree_ != nullptr) tree_->rollback();
+}
+
+void BTree::Transaction::require_usable() const {
+  if (tree_ == nullptr) throw std::logic_error("transaction is already committed");
+  if (failed_) throw std::logic_error("transaction failed earlier and can only be undone");
+}
+
+void BTree::Transaction::put(std::string_view key, std::string_view value) {
+  require_usable();
+  // Checked separately so that adding the sizes cannot overflow.
+  if (key.size() > kMaxEntrySize || value.size() > kMaxEntrySize - key.size()) {
+    throw std::length_error("key and value are too large");
+  }
+  failed_ = true;  // Stays set if the change throws.
+  tree_->put_entry(key, value);
+  failed_ = false;
+}
+
+bool BTree::Transaction::remove(std::string_view key) {
+  require_usable();
+  failed_ = true;  // Stays set if the change throws.
+  const bool removed = tree_->remove_entry(key);
+  failed_ = false;
+  return removed;
+}
+
+void BTree::Transaction::commit() {
+  require_usable();
+  failed_ = true;  // Stays set if the commit throws.
+  tree_->commit();
+  tree_ = nullptr;
+}
+
+BTree::Transaction BTree::begin() {
+  require_no_transaction();
+  // Done here and not at the end of a commit, so that a commit never throws after its changes are
+  // already safe.
+  if (pool_.log_size() > log_limit_) pool_.checkpoint();
+  in_transaction_ = true;
+  return Transaction(*this);
+}
+
+void BTree::put(std::string_view key, std::string_view value) {
+  Transaction transaction = begin();
+  transaction.put(key, value);
+  transaction.commit();
+}
+
+bool BTree::remove(std::string_view key) {
+  Transaction transaction = begin();
+  const bool removed = transaction.remove(key);
+  transaction.commit();
+  return removed;
+}
+
+void BTree::checkpoint() {
+  require_no_transaction();
+  pool_.checkpoint();
+}
+
+void BTree::require_no_transaction() const {
+  if (in_transaction_) throw std::logic_error("a transaction is still open");
+}
+
+void BTree::commit() {
+  if (pool_.has_changes()) {
+    save_meta();
+    pool_.commit();
+  }
+  committed_meta_ = meta_;
+  in_transaction_ = false;
+}
+
+void BTree::rollback() noexcept {
+  pool_.rollback();
+  meta_ = committed_meta_;
+  in_transaction_ = false;
 }
 
 void BTree::load_meta() {
-  if (pool_.file_size() == 0) {
-    meta_ = {.root = 1, .pages = 2};
-    Node(pool_.create(meta_.root).edit()).reset(NodeType::kLeaf, 0);
-    save_meta();
-    pool_.flush();
-    return;
-  }
   const BufferPool::Page page = pool_.fetch(kMetaPage);
   const auto data = page.data();
+  if (!std::ranges::equal(data.subspan<kMagicOffset, kMagic.size()>(),
+                          std::as_bytes(std::span(kMagic)))) {
+    throw std::runtime_error("not a BlackoutDB tree");
+  }
   meta_.root = read_u32(data.subspan<12, 4>());
   meta_.pages = read_u32(data.subspan<16, 4>());
   meta_.first_free = read_u32(data.subspan<20, 4>());
   meta_.entries = read_u32(data.subspan<24, 4>()) | std::uint64_t{read_u32(data.subspan<28, 4>())}
                                                         << 32;
+  committed_meta_ = meta_;
 }
 
 void BTree::save_meta() {
@@ -72,18 +141,6 @@ void BTree::save_meta() {
   write_u32(data.subspan<20, 4>(), meta_.first_free);
   write_u32(data.subspan<24, 4>(), static_cast<std::uint32_t>(meta_.entries));
   write_u32(data.subspan<28, 4>(), static_cast<std::uint32_t>(meta_.entries >> 32));
-}
-
-void BTree::require_healthy() const {
-  if (failed_) throw std::logic_error("tree failed earlier and may be half changed");
-}
-
-void BTree::flush() {
-  require_healthy();
-  failed_ = true;  // Stays set if anything below throws.
-  save_meta();
-  pool_.flush();
-  failed_ = false;
 }
 
 // Goes down from the root to the leaf where `key` belongs. If `path` is given, it receives the
@@ -122,14 +179,7 @@ void BTree::scan(std::string_view first_key, const Visitor& visit) const {
   }
 }
 
-void BTree::put(std::string_view key, std::string_view value) {
-  require_healthy();
-  // Checked separately so that adding the sizes cannot overflow.
-  if (key.size() > kMaxEntrySize || value.size() > kMaxEntrySize - key.size()) {
-    throw std::length_error("key and value are too large");
-  }
-
-  failed_ = true;  // Stays set if anything below throws.
+void BTree::put_entry(std::string_view key, std::string_view value) {
   std::vector<Step> path;
   const PageId leaf_id = find_leaf(key, &path);
   std::size_t position = 0;
@@ -144,7 +194,6 @@ void BTree::put(std::string_view key, std::string_view value) {
     }
   }
   insert(std::move(path), leaf_id, position, std::string(key), std::string(value));
-  failed_ = false;
 }
 
 // Inserts an entry into a node. If it does not fit, splits the node in two and inserts an entry for
@@ -214,8 +263,7 @@ void BTree::insert(std::vector<Step> path, PageId id, std::size_t position, std:
   }
 }
 
-bool BTree::remove(std::string_view key) {
-  require_healthy();
+bool BTree::remove_entry(std::string_view key) {
   std::vector<Step> path;
   const PageId leaf_id = find_leaf(key, &path);
   {
@@ -227,9 +275,7 @@ bool BTree::remove(std::string_view key) {
   }
   --meta_.entries;
 
-  failed_ = true;  // Stays set if the merge throws.
   merge_small_nodes(std::move(path), leaf_id);
-  failed_ = false;
   return true;
 }
 

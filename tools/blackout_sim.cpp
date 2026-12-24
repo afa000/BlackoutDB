@@ -1,12 +1,17 @@
 // Runs the crash search from the command line, and replays single scenarios.
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "crash_search.h"
@@ -17,7 +22,7 @@ using namespace blackout::sim;
 
 constexpr std::string_view kUsage =
     "usage: blackout_sim [SEEDS]                      search (default: 100 seeds)\n"
-    "       blackout_sim replay log|store SEED [CRASH...]\n"
+    "       blackout_sim replay log|store|tree SEED [CRASH...]\n"
     "\n"
     "CRASH is an operation number and a kind: 7p cuts the power during operation 7,\n"
     "and 7k kills only the process. The first CRASH applies to the first run, and so on.\n";
@@ -29,15 +34,17 @@ std::optional<std::uint64_t> parse_number(std::string_view text) {
   return value;
 }
 
-std::string_view name(Workload workload) { return workload == Workload::kLog ? "log" : "store"; }
+constexpr std::pair<std::string_view, Workload> kWorkloads[] = {
+    {"log", Workload::kLog}, {"store", Workload::kStore}, {"tree", Workload::kTree}};
 
 std::optional<Scenario> parse_scenario(const std::vector<std::string_view>& args) {
-  if (args.size() < 3 || (args[1] != "log" && args[1] != "store")) return std::nullopt;
+  if (args.size() < 3) return std::nullopt;
+  const auto workload =
+      std::ranges::find(kWorkloads, args[1], &std::pair<std::string_view, Workload>::first);
   const auto seed = parse_number(args[2]);
-  if (!seed) return std::nullopt;
+  if (workload == std::end(kWorkloads) || !seed) return std::nullopt;
 
-  Scenario scenario{.workload = args[1] == "log" ? Workload::kLog : Workload::kStore,
-                    .seed = *seed};
+  Scenario scenario{.workload = workload->second, .seed = *seed};
   for (std::size_t i = 3; i < args.size(); ++i) {
     const std::string_view crash = args[i];
     if (crash.empty() || (crash.back() != 'p' && crash.back() != 'k')) return std::nullopt;
@@ -61,16 +68,45 @@ int replay(const Scenario& scenario) {
   return 0;
 }
 
+// Divides the seeds among all processor cores. Seeds are handed out in order, so the failure that
+// is reported is always the one with the lowest seed.
+Report parallel_search(Workload workload, std::uint64_t seeds) {
+  Report total;
+  std::mutex mutex;
+  std::atomic<std::uint64_t> next_seed = 0;
+  std::atomic<bool> stop = false;
+  {
+    std::vector<std::jthread> threads;
+    for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency()); ++i) {
+      threads.emplace_back([&] {
+        while (!stop) {
+          const std::uint64_t seed = next_seed++;
+          if (seed >= seeds) return;
+          const Report report = search(workload, seed, 1);
+          const std::lock_guard lock(mutex);
+          total.scenarios += report.scenarios;
+          total.crashes += report.crashes;
+          if (report.failure) {
+            stop = true;
+            if (!total.failure || seed < total.failure->seed) total.failure = report.failure;
+          }
+        }
+      });
+    }
+  }  // Waits for all threads.
+  return total;
+}
+
 int search_all(std::uint64_t seeds) {
-  for (const Workload workload : {Workload::kLog, Workload::kStore}) {
+  for (const auto& [name, workload] : kWorkloads) {
     const auto start = std::chrono::steady_clock::now();
-    const Report report = search(workload, 0, seeds);
+    const Report report = parallel_search(workload, seeds);
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-    std::cout << name(workload) << ": " << report.scenarios << " scenarios, " << report.crashes
+    std::cout << name << ": " << report.scenarios << " scenarios, " << report.crashes
               << " crashes, " << elapsed.count() << " s\n";
     if (report.failure) {
-      std::cout << "\nFound a failure. To see it again:\n  blackout_sim replay " << name(workload)
-                << " " << report.failure->seed;
+      std::cout << "\nFound a failure. To see it again:\n  blackout_sim replay " << name << " "
+                << report.failure->seed;
       for (const CrashPoint& crash : report.failure->crashes) {
         std::cout << " " << crash.operation << (crash.kind == CrashKind::kPowerLoss ? "p" : "k");
       }

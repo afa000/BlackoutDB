@@ -12,6 +12,7 @@ namespace blackout::sim {
 enum class Workload {
   kLog,    // Appends several records before each sync.
   kStore,  // Random put and remove calls.
+  kTree,   // Random transactions on a B+ tree, some of them undone.
 };
 
 struct CrashPoint {

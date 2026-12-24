@@ -8,8 +8,10 @@ every write that was not synced. BlackoutDB sends all disk access through one
 [interface](src/file.h), so a simulated disk can take the place of the real one, cut the power during
 any operation, and check what the engine recovers.
 
-**Status: early development.** The crash-safe store keeps all its data in memory. A B+ tree that keeps
-data on disk also works, but is not crash-safe yet. Joining the two is the next step.
+It has a B+ tree with transactions, for data larger than memory, and a simpler log-based store.
+
+**Status: early development.** Everything described here works and is tested, but only one thread can use
+it, and it has not been tuned for speed.
 
 ## The simulator
 
@@ -21,8 +23,11 @@ restart it checks one rule:
 > The recovered data must match some moment in the history of changes, no older than the last
 > confirmed change. Whatever was recovered counts as confirmed from then on.
 
-Searching 2,000 seeds covers 2.3 million scenarios with 6.9 million crashes, and takes about 50
-seconds on an i7-12700K. No failures are known.
+It tests the log, the store and the B+ tree. For the tree it keeps only two pages in memory and uses
+large entries, so that pages are evicted, split and merged all the time while the crashes happen.
+
+Searching 300 seeds covers 1.0 million scenarios with 3.0 million crashes, and takes about 50 seconds on
+an i7-12700K. No failures are known.
 
 ### Can it find bugs?
 
@@ -40,9 +45,18 @@ only the simulator look for the problem:
 | Do not sync at the end of recovery | `replay log 0 1p 5p` |
 | Sync before removing damaged records, not after | `replay log 1 7p 5p` |
 | Refuse to open a log whose creation was interrupted | `replay log 0 1k 2p` |
+| Tree: confirm a transaction without syncing the log | `replay tree 0 1p 7p` |
+| Tree: clear the log before the main file is synced | `replay tree 0 1p 6k` |
+| Tree: do not sync after clearing the log | `replay tree 1 3p 17p` |
+| Tree: during recovery, write pages before the log is synced | `replay tree 0 6k 2p` |
+| Tree: create the main file after syncing the folder | `replay tree 1 1p 7p` |
+| Tree: write uncommitted pages to the main file | `replay tree 0 1p 6k` |
+| Tree: leave page 0 out of the log | `replay tree 0` |
+| Tree: forget pages in memory during a checkpoint | `replay tree 1 1p 7p` |
+| Tree: undo a transaction with an outdated page | `replay tree 0` |
 
-The last one was a real bug. The first search found it in code that passed all 36 tests written
-before the simulator:
+The interrupted log creation was a real bug. The first search found it in code that passed all 36 tests
+written before the simulator:
 
 ```text
 run 2
@@ -72,7 +86,7 @@ took it for someone else's file and would have refused to open it forever.
 
 ## How the engine works
 
-### The crash-safe store
+### The log-based store
 
 [`Store`](src/store.h) keeps every value in memory and appends each change to a [`Log`](src/log.h).
 `put` returns only after the change is synced. Opening the store replays the log, stops at the first
@@ -87,23 +101,45 @@ Current limits:
 
 ### The B+ tree
 
-[`BTree`](src/btree.h) is a sorted map kept in 4 KB pages, for data larger than memory.
+[`BTree`](src/btree.h) is a sorted map kept in 4 KB pages, for data larger than memory. Changes are made
+in transactions:
+
+```cpp
+BTree::Transaction transaction = tree.begin();
+transaction.put("alice", "90");
+transaction.put("bob", "110");
+transaction.commit();  // When this returns, both changes are safe. Without it, neither happens.
+```
 
 - [Pages](src/node.h) hold entries of any size up to 1,000 bytes. A sorted list of small slots points to
   the entries, so a page can be searched with binary search.
-- The [buffer pool](src/buffer_pool.h) keeps a fixed number of pages in memory, evicts the least
-  recently used one, and verifies a checksum whenever it reads a page.
 - Full pages split. Pages less than half full merge with a neighbor if both fit in one page, and
   freed pages are used again.
+- The [buffer pool](src/buffer_pool.h) keeps recently used pages in memory and evicts the least recently
+  used one. Uncommitted changes stay in memory, so undoing them never touches the disk.
 
-One million entries of 116 bytes make a tree four levels tall and a 164 MB file. Building it and
-reading it back used 4 MB of page memory.
+### How a transaction survives a power failure
 
-The tests run 160,000 random operations on trees with as few as four pages in memory. They compare
-every tree with a `std::map` and regularly check all of its structural rules.
+[`PageFile`](src/page_file.h) keeps a main file and a log. A commit writes every changed page to the log
+as a single record and syncs it. The record has one checksum, so after a crash it is either complete or
+ignored. Two rules keep every committed page intact in at least one of the two files:
 
-**It is not crash-safe yet:** a power failure can leave its file half written. The simulator does not
-test it yet, for that reason.
+1. A page is written to the main file only after the log that contains it was synced.
+2. The log is cleared only after the main file was synced.
+
+When the log grows past 4 MB, the next transaction starts with a checkpoint, which copies the pages to
+the main file and clears the log. Opening the tree does the same with whatever the log contains.
+
+Current limits:
+
+- One process, one thread, one transaction at a time.
+- A transaction can change at most about 4,000 pages, and they must fit in memory.
+- Every commit writes whole pages, even for a small change, and waits for its own sync.
+- If a record in the middle of the log is damaged, that commit and all later ones in the log are lost.
+  Because the main file may already contain newer pages, the tree can then be inconsistent.
+
+The tests run 160,000 random operations in transactions, some of them undone, with as little as one page
+of cache. They compare every tree with a `std::map` and regularly check all of its structural rules.
 
 ## Build and test
 
@@ -119,7 +155,7 @@ The three configurations are GCC and Clang with AddressSanitizer and UndefinedBe
 an optimized GCC build. To run the search yourself, or see one scenario step by step:
 
 ```bash
-~/.cache/blackoutdb/release/blackout_sim 2000
+~/.cache/blackoutdb/release/blackout_sim 300
 ~/.cache/blackoutdb/release/blackout_sim replay log 1 7p 3k
 ```
 
@@ -132,5 +168,5 @@ operation 3 of the second run.
 - [x] Append-only log with checksums and recovery, and a small key-value store on top
 - [x] Power-loss simulator, checked against deliberately introduced bugs
 - [x] Pages, buffer pool and B+ tree
-- [ ] Transactions and checkpoints, making the B+ tree crash-safe
+- [x] Transactions and checkpoints, making the B+ tree crash-safe
 - [ ] Group commit and benchmarks

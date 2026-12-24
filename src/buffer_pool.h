@@ -3,25 +3,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
-#include <memory>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "file.h"
+#include "page_file.h"
 
 namespace blackout {
 
-inline constexpr std::size_t kPageSize = 4096;
-
-// Page N is stored at byte N * kPageSize of the file.
-using PageId = std::uint32_t;
-
-// Keeps a fixed number of pages in memory. When a page is needed and there is no room, the page
-// that has gone unused the longest is evicted, and written to the file first if it was changed.
+// Keeps recently used pages in memory. When a page is needed and there is no room, the page that
+// has gone unused the longest is evicted.
 //
-// The first 4 bytes of every page belong to the pool. They hold a checksum, set when the page is
-// written and verified when it is read.
+// Changes to pages are temporary until commit() makes all of them permanent or rollback() undoes
+// all of them. Until then they exist only in memory.
 class BufferPool {
  public:
   // Access to one page. The page is pinned, meaning it cannot be evicted, until this is destroyed.
@@ -36,7 +32,7 @@ class BufferPool {
     PageId id() const;
     std::span<const std::byte, kPageSize> data() const;
 
-    // Like data(), but allows changes and remembers that the page must be written back.
+    // Like data(), but allows changes. The first 4 bytes are reserved for PageFile.
     std::span<std::byte, kPageSize> edit();
 
    private:
@@ -47,29 +43,44 @@ class BufferPool {
     std::size_t frame_;
   };
 
-  // `capacity` is the number of pages to keep in memory. The pool must outlive its pages.
-  BufferPool(std::unique_ptr<File> file, std::size_t capacity);
+  // `capacity` is the number of pages to keep in memory. Pinned pages and uncommitted changes have
+  // to stay in memory, so the pool grows if they alone need more room than that.
+  BufferPool(Directory& directory, std::string_view name, std::size_t capacity);
   BufferPool(const BufferPool&) = delete;
   BufferPool& operator=(const BufferPool&) = delete;
 
-  // Throws std::runtime_error if the page on disk is damaged or if every page in memory is pinned.
+  // Throws std::runtime_error if the page on disk is damaged.
   Page fetch(PageId id);
 
   // Returns a page filled with zeros, without reading the file. For pages about to be overwritten.
   Page create(PageId id);
 
-  // Writes every changed page and syncs the file. The pages are written in no particular order, so
-  // a power failure during flush() can leave a mix of old and new pages.
-  void flush();
+  // Makes all changes permanent. When this returns, they are safe from a power failure. If it
+  // throws, they are still uncommitted. No page may be pinned during commit() or rollback().
+  void commit();
 
-  std::uint64_t file_size() const { return file_->size(); }
+  // Undoes all changes since the last commit.
+  void rollback() noexcept;
+
+  // Moves everything committed so far from the log to the main file, and clears the log. There must
+  // be no uncommitted changes.
+  void checkpoint();
+
+  bool has_changes() const { return !changed_.empty(); }
+  bool file_empty() const { return file_.empty(); }
+  std::uint64_t log_size() const { return file_.log_size(); }
 
  private:
-  // A place in memory for one page. Its position is always in exactly one of the three lists below.
+  // A place in memory for one page. Its position is always in exactly one of the four lists below.
   struct Frame {
     PageId id = 0;
     std::size_t pins = 0;
-    bool changed = false;
+    bool uncommitted = false;  // Changed since the last commit.
+    bool unwritten = false;    // The committed version is in the log, but not in the main file yet.
+    std::vector<std::byte> data;
+    // The committed version, for rollback(). Kept only if the page is both uncommitted and
+    // unwritten. Otherwise the main file has it.
+    std::vector<std::byte> committed;
     std::list<std::size_t>::iterator position;
   };
 
@@ -78,17 +89,17 @@ class BufferPool {
   void unpin(std::size_t frame) noexcept;
   std::size_t take_frame();
   void assign(std::size_t frame, PageId id);
-  void read(std::size_t frame, PageId id);
   void write(std::size_t frame);
 
-  std::unique_ptr<File> file_;
-  std::vector<std::byte> memory_;
+  PageFile file_;
+  std::size_t capacity_;
   std::vector<Frame> frames_;
   std::unordered_map<PageId, std::size_t> frame_of_;
 
   std::list<std::size_t> empty_;
   std::list<std::size_t> pinned_;
-  std::list<std::size_t> idle_;  // Not pinned, least recently used first.
+  std::list<std::size_t> changed_;  // Not pinned, uncommitted.
+  std::list<std::size_t> idle_;  // Not pinned, no uncommitted changes, least recently used first.
 };
 
 }  // namespace blackout
