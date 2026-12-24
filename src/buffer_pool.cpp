@@ -69,6 +69,7 @@ void BufferPool::commit() {
   for (const std::size_t frame : changed_) {
     frames_[frame].uncommitted = false;
     frames_[frame].unwritten = true;
+    frames_[frame].log_position = file_.log_position();
     frames_[frame].committed.clear();
   }
   idle_.splice(idle_.end(), changed_);
@@ -145,7 +146,7 @@ void BufferPool::assign(std::size_t frame, PageId id) {
 // Writes a committed page to the main file.
 void BufferPool::write(std::size_t frame) {
   assert(!frames_[frame].uncommitted);
-  file_.write(frames_[frame].id, bytes(frame));
+  file_.write(frames_[frame].id, bytes(frame), frames_[frame].log_position);
   frames_[frame].unwritten = false;
 }
 

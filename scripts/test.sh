@@ -17,13 +17,13 @@ fi
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 declare -A pids
-for preset in debug clang release; do
+for preset in debug clang thread release; do
   run_preset "$preset" >"$logs/$preset" 2>&1 &
   pids[$preset]=$!
 done
 
 failed=0
-for preset in debug clang release; do
+for preset in debug clang thread release; do
   if wait "${pids[$preset]}"; then
     echo "PASS $preset: $(grep 'tests passed' "$logs/$preset")"
   else

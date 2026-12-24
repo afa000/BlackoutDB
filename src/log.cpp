@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -70,14 +71,29 @@ void Log::recover(const RecordHandler& on_record) {
   // system's memory, if the last process died before syncing them. The caller is about to rely on
   // them, so they have to be safe first.
   file_->sync();
+  synced_ = end_;
+}
+
+void Log::check_failed() const {
+  if (failed_) throw std::runtime_error("log failed earlier; open it again to recover");
 }
 
 void Log::require_healthy() const {
-  if (failed_) throw std::logic_error("log failed earlier; open it again to recover");
+  const std::lock_guard lock(mutex_);
+  check_failed();
+}
+
+std::uint64_t Log::position() const {
+  const std::lock_guard lock(mutex_);
+  return cleared_ + end_;
+}
+
+std::uint64_t Log::size() const {
+  const std::lock_guard lock(mutex_);
+  return end_;
 }
 
 void Log::append(std::span<const std::byte> payload) {
-  require_healthy();
   if (payload.size() > kMaxPayload) throw std::length_error("log record is too large");
 
   std::vector<std::byte> body;
@@ -90,28 +106,58 @@ void Log::append(std::span<const std::byte> payload) {
   append_u32(record, crc32c(body));
   record.insert(record.end(), body.begin(), body.end());
 
+  const std::lock_guard lock(mutex_);
+  check_failed();
   failed_ = true;  // Stays set if the write throws.
   file_->write_at(end_, record);
   failed_ = false;
   end_ += record.size();
 }
 
-void Log::sync() {
-  require_healthy();
-  failed_ = true;
-  file_->sync();
-  failed_ = false;
+void Log::sync(std::uint64_t position) {
+  std::unique_lock lock(mutex_);
+  assert(position <= cleared_ + end_);
+  while (synced_ < position) {
+    check_failed();
+    if (syncing_) {
+      sync_finished_.wait(lock);
+      continue;
+    }
+
+    // Nobody is syncing, so this thread does it, for every record that is in the log by now.
+    // Records added after this point have to wait for the next sync, because this one may miss
+    // them.
+    const std::uint64_t target = cleared_ + end_;
+    syncing_ = true;
+    lock.unlock();  // Lets other threads add records in the meantime.
+    try {
+      file_->sync();
+    } catch (...) {
+      lock.lock();
+      failed_ = true;
+      syncing_ = false;
+      sync_finished_.notify_all();
+      throw;
+    }
+    lock.lock();
+    synced_ = target;
+    syncing_ = false;
+    sync_finished_.notify_all();
+  }
 }
 
 void Log::clear() {
-  require_healthy();
+  const std::lock_guard lock(mutex_);
+  check_failed();
+  assert(synced_ == cleared_ + end_);  // So no sync is running either.
   failed_ = true;
   file_->truncate(kMagic.size());
-  end_ = kMagic.size();
   // Without this sync, a power failure could undo the truncate but keep newer records. The new ones
   // would then be followed by whichever old records happen to line up with them.
   file_->sync();
   failed_ = false;
+  cleared_ += end_ - kMagic.size();
+  end_ = kMagic.size();
 }
 
 }  // namespace blackout

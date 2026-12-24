@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 #include <vector>
 
 #include "test_util.h"
@@ -30,6 +31,7 @@ class PageFileTest : public ::testing::Test {
       pages.emplace(id, std::span(data[id]).first<kPageSize>());
     }
     file.commit(pages);
+    file.sync(file.log_position());
   }
 
   static int read(const PageFile& file, PageId id) {
@@ -70,7 +72,7 @@ TEST_F(PageFileTest, OpeningRepairsAHalfWrittenPage) {
     PageFile file = open();
     commit(file, {{0, 5}, {1, 6}});
     std::vector<std::byte> data = page(6);
-    file.write(1, std::span(data).first<kPageSize>());
+    file.write(1, std::span(data).first<kPageSize>(), file.log_position());
   }
   disk_->data.resize(kPageSize + 1000);
   EXPECT_EQ(read(open(), 1), 6);
@@ -80,12 +82,23 @@ TEST_F(PageFileTest, CheckpointSyncsAndClearsTheLog) {
   PageFile file = open();
   commit(file, {{0, 5}});
   std::vector<std::byte> data = page(5);
-  file.write(0, std::span(data).first<kPageSize>());
+  file.write(0, std::span(data).first<kPageSize>(), file.log_position());
   EXPECT_TRUE(disk_->unsynced_changes);
   file.checkpoint();
   EXPECT_FALSE(disk_->unsynced_changes);
   EXPECT_FALSE(log_->unsynced_changes);
   EXPECT_EQ(log_->data.size(), 8u);
+  EXPECT_EQ(read(open(), 0), 5);
+}
+
+TEST_F(PageFileTest, StopsAfterAFailedCheckpoint) {
+  PageFile file = open();
+  commit(file, {{0, 5}});
+  disk_->fail_syncs = true;
+  EXPECT_THROW(file.checkpoint(), std::system_error);
+  disk_->fail_syncs = false;
+  EXPECT_THROW(commit(file, {{0, 6}}), std::runtime_error);
+  EXPECT_THROW(file.checkpoint(), std::runtime_error);
   EXPECT_EQ(read(open(), 0), 5);
 }
 

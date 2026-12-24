@@ -89,6 +89,22 @@ TEST_F(BufferPoolTest, NeverEvictsAPinnedPage) {
   EXPECT_EQ(marker(other), 1);
 }
 
+// A page may not reach the main file before the log that contains it is safe.
+TEST_F(BufferPoolTest, SyncsTheLogBeforeEvictingAPage) {
+  make_pages(4);
+  const auto pool = open(2);
+  pool->fetch(0).edit()[100] = std::byte{77};
+  pool->commit();
+  EXPECT_TRUE(log_->unsynced_changes);
+  disk_->fail_writes = true;  // Stops the eviction right after the point of interest.
+  EXPECT_THROW(
+      {
+        for (const PageId id : {1u, 2u}) pool->fetch(id);
+      },
+      std::system_error);
+  EXPECT_FALSE(log_->unsynced_changes);
+}
+
 TEST_F(BufferPoolTest, NeverWritesUncommittedChanges) {
   make_pages(8);
   const auto pool = open(2);

@@ -20,7 +20,7 @@ COPIES = min(4, os.cpu_count() or 1)  # How many bugs to check at the same time.
 # Divides the cores among the copies. If each build used all of them, memory could run out.
 BUILD_JOBS = str(max(1, (os.cpu_count() or 1) // COPIES))
 LOG, STORE = "src/log.cpp", "src/store.cpp"
-PAGES, POOL = "src/page_file.cpp", "src/buffer_pool.cpp"
+PAGES, POOL, TREE = "src/page_file.cpp", "src/buffer_pool.cpp", "src/btree.cpp"
 PUT_END = "  log_.append(record);\n  log_.sync();\n  apply(record);\n}"
 REMOVE_END = "  log_.append(record);\n  log_.sync();\n  apply(record);\n  return true;"
 
@@ -41,29 +41,38 @@ BUGS = [
     ("Leave damaged records in place after recovery",
      [(LOG, "  if (discarded_bytes_ > 0) file_->truncate(end_);\n", "")]),
     ("Do not sync at the end of recovery",
-     [(LOG, "  file_->sync();\n}\n\nvoid Log::require_healthy", "}\n\nvoid Log::require_healthy")]),
+     [(LOG, "  file_->sync();\n  synced_ =", "  synced_ =")]),
     ("Sync before removing damaged records, not after",
      [(LOG, "  if (discarded_bytes_ > 0) file_->truncate(end_);\n",
        "  file_->sync();\n  if (discarded_bytes_ > 0) file_->truncate(end_);\n"),
-      (LOG, "  file_->sync();\n}\n\nvoid Log::require_healthy", "}\n\nvoid Log::require_healthy")]),
+      (LOG, "  file_->sync();\n  synced_ =", "  synced_ =")]),
     ("Refuse to open a log whose creation was interrupted",
      [(LOG, "if (file_->size() > magic.size()) throw", "if (file_->size() > 0) throw")]),
     ("Tree: confirm a transaction without syncing the log",
-     [(PAGES, "  log_.sync();\n", "")]),
+     [(TREE, "tree.sync(commit_without_sync());", "commit_without_sync();")]),
+    ("Tree: confirm a transaction without saving the ones it has read from",
+     [(TREE, "  if (pool_.has_changes()) {", "  if (!pool_.has_changes()) {\n    in_transaction_ = false;\n"
+       "    return 0;\n  } else {")]),
+    ("Tree: write a page to the main file before its commit is synced",
+     [(PAGES, "  log_.sync(log_position);\n", "")]),
+    ("Tree: sync only the commits before that one",
+     [(POOL, "  file_.commit(pages);\n", "  const auto before = file_.log_position();\n  file_.commit(pages);\n"),
+      (POOL, ".log_position = file_.log_position();", ".log_position = before;")]),
+    ("Tree: start counting log positions again after a checkpoint",
+     [(LOG, "  cleared_ += end_ - kMagic.size();\n", "")]),
     ("Tree: clear the log before the main file is synced",
      [(PAGES, "  file_->sync();\n", "")]),
     ("Tree: do not sync after clearing the log",
-     [(LOG, "  file_->sync();\n  failed_ = false;\n}\n\n}  // namespace", "  failed_ = false;\n}\n\n}  // namespace")]),
+     [(LOG, "  file_->sync();\n  failed_ = false;\n  cleared_", "  failed_ = false;\n  cleared_")]),
     ("Tree: during recovery, write pages before the log is synced",
      [(PAGES, ".assign(page.begin(), page.end());\n", ".assign(page.begin(), page.end());\n"
-       "write(read_u32(record.first<kIdSize>()), "
-       "std::span(recovered[read_u32(record.first<kIdSize>())]).first<kPageSize>());\n")]),
+       "file_->write_at(position_of(read_u32(record.first<kIdSize>())), page);\n")]),
     ("Tree: create the main file after syncing the folder",
      [("src/page_file.h", "  std::unique_ptr<File> file_;\n  Log log_;\n",
        "  Log log_;\n  std::unique_ptr<File> file_;\n")]),
     ("Tree: write uncommitted pages to the main file",
      [(POOL, "  if (!empty_.empty()) return empty_.front();\n",
-       "  for (const std::size_t f : changed_) file_.write(frames_[f].id, bytes(f));\n"
+       "  for (const std::size_t f : changed_) file_.write(frames_[f].id, bytes(f), 0);\n"
        "  if (!empty_.empty()) return empty_.front();\n")]),
     ("Tree: leave page 0 out of the log",
      [(POOL, "for (const std::size_t frame : changed_) pages.emplace",

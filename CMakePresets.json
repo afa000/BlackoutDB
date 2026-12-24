@@ -15,7 +15,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_CXX_COMPILER": "g++",
-        "BLACKOUT_SANITIZE": "ON"
+        "BLACKOUT_SANITIZE": "address,undefined"
       }
     },
     {
@@ -23,6 +23,12 @@
       "displayName": "Clang, debug, address and undefined-behavior sanitizers",
       "inherits": "debug",
       "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++" }
+    },
+    {
+      "name": "thread",
+      "displayName": "Clang, debug, thread sanitizer",
+      "inherits": "clang",
+      "cacheVariables": { "BLACKOUT_SANITIZE": "thread" }
     },
     {
       "name": "release",
@@ -35,13 +41,15 @@
     }
   ],
   "buildPresets": [
-    { "name": "debug", "configurePreset": "debug" },
-    { "name": "clang", "configurePreset": "clang" },
-    { "name": "release", "configurePreset": "release" }
+    { "name": "debug", "configurePreset": "debug", "jobs": 8 },
+    { "name": "clang", "configurePreset": "clang", "jobs": 8 },
+    { "name": "thread", "configurePreset": "thread", "jobs": 8 },
+    { "name": "release", "configurePreset": "release", "jobs": 8 }
   ],
   "testPresets": [
     { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error", "jobs": 6 } },
     { "name": "clang", "configurePreset": "clang", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error", "jobs": 6 } },
+    { "name": "thread", "configurePreset": "thread", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error", "jobs": 6 } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error", "jobs": 6 } }
   ]
 }

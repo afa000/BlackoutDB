@@ -55,9 +55,15 @@ class BufferPool {
   // Returns a page filled with zeros, without reading the file. For pages about to be overwritten.
   Page create(PageId id);
 
-  // Makes all changes permanent. When this returns, they are safe from a power failure. If it
-  // throws, they are still uncommitted. No page may be pinned during commit() or rollback().
+  // Turns all changes into a commit. It is safe from a power failure once sync(log_position())
+  // returns. If commit() throws, the changes are still uncommitted. No page may be pinned during
+  // commit() or rollback().
   void commit();
+  std::uint64_t log_position() const { return file_.log_position(); }
+
+  // Waits until all commits up to a log position are safe. Unlike everything else here, this may be
+  // called while other threads use the pool.
+  void sync(std::uint64_t log_position) { file_.sync(log_position); }
 
   // Undoes all changes since the last commit.
   void rollback() noexcept;
@@ -69,6 +75,7 @@ class BufferPool {
   bool has_changes() const { return !changed_.empty(); }
   bool file_empty() const { return file_.empty(); }
   std::uint64_t log_size() const { return file_.log_size(); }
+  void require_healthy() const { file_.require_healthy(); }
 
  private:
   // A place in memory for one page. Its position is always in exactly one of the four lists below.
@@ -77,6 +84,7 @@ class BufferPool {
     std::size_t pins = 0;
     bool uncommitted = false;  // Changed since the last commit.
     bool unwritten = false;    // The committed version is in the log, but not in the main file yet.
+    std::uint64_t log_position = 0;  // If unwritten, the position after that commit.
     std::vector<std::byte> data;
     // The committed version, for rollback(). Kept only if the page is both uncommitted and
     // unwritten. Otherwise the main file has it.

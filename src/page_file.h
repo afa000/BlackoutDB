@@ -44,20 +44,29 @@ class PageFile {
   // Reads a page from the main file. Throws std::runtime_error if it is missing or damaged.
   void read(PageId id, std::span<std::byte, kPageSize> page) const;
 
-  // Saves new versions of pages. When this returns, all of them are safe. Throws std::length_error
-  // if there are more than kMaxCommitPages. If it throws, either all or none of them will be there
-  // when the file is opened again. After a file error, every later commit() and checkpoint() throws
-  // too.
+  // Saves new versions of pages. They are safe once sync(log_position()) returns. Until then,
+  // either all or none of them survive a power failure. Throws std::length_error if there are more
+  // than kMaxCommitPages.
+  //
+  // After a file error, nothing in memory can be trusted to be on the disk. Every later commit()
+  // and checkpoint() then throws std::runtime_error, and so does require_healthy().
   using Pages = std::map<PageId, std::span<const std::byte, kPageSize>>;
   void commit(const Pages& pages);
+  std::uint64_t log_position() const { return log_.position(); }
 
-  // Writes a page to the main file. Only for the latest committed version of a page.
-  void write(PageId id, std::span<std::byte, kPageSize> page);
+  // Waits until all commits up to a log position are safe. Unlike everything else here, this may be
+  // called while other threads use the file.
+  void sync(std::uint64_t log_position) { log_.sync(log_position); }
+
+  // Writes a page to the main file. Only for the latest committed version of a page. `log_position`
+  // is the position after that commit. The log is synced up to there first, to follow rule 1.
+  void write(PageId id, std::span<std::byte, kPageSize> page, std::uint64_t log_position);
 
   // Clears the log. Every committed page must have been passed to write() first.
   void checkpoint();
 
   std::uint64_t log_size() const { return log_.size(); }
+  void require_healthy() const;
 
  private:
   using SavedPages = std::map<PageId, std::vector<std::byte>>;

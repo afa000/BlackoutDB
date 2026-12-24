@@ -13,6 +13,9 @@ namespace blackout {
 // blackout.
 //
 // Failures are reported by throwing std::system_error.
+//
+// While one thread is in sync(), other threads may read and write the same file. A write that has
+// not returned before sync() is called may or may not be included.
 class File {
  public:
   virtual ~File() = default;

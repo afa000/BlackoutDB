@@ -30,7 +30,7 @@ BTree::BTree(Directory& directory, std::string_view name, std::size_t capacity,
   if (pool_.file_empty()) {
     meta_ = {.root = 1, .pages = 2};
     Node(pool_.create(meta_.root).edit()).reset(NodeType::kLeaf, 0);
-    commit();
+    sync(commit());
   } else {
     load_meta();
   }
@@ -64,20 +64,37 @@ bool BTree::Transaction::remove(std::string_view key) {
   return removed;
 }
 
-void BTree::Transaction::commit() {
+std::uint64_t BTree::Transaction::commit_without_sync() {
   require_usable();
   failed_ = true;  // Stays set if the commit throws.
-  tree_->commit();
+  const std::uint64_t position = tree_->commit();
   tree_ = nullptr;
+  lock_.unlock();
+  return position;
+}
+
+void BTree::Transaction::commit() {
+  require_usable();
+  BTree& tree = *tree_;
+  // The tree is unlocked during the sync. That is what lets commits of several threads share one.
+  tree.sync(commit_without_sync());
+}
+
+// Waits for other threads and locks the tree.
+std::unique_lock<std::recursive_mutex> BTree::lock() const {
+  std::unique_lock lock(mutex_);
+  pool_.require_healthy();
+  return lock;
 }
 
 BTree::Transaction BTree::begin() {
+  std::unique_lock guard = lock();
   require_no_transaction();
   // Done here and not at the end of a commit, so that a commit never throws after its changes are
   // already safe.
   if (pool_.log_size() > log_limit_) pool_.checkpoint();
   in_transaction_ = true;
-  return Transaction(*this);
+  return Transaction(*this, std::move(guard));
 }
 
 void BTree::put(std::string_view key, std::string_view value) {
@@ -94,6 +111,7 @@ bool BTree::remove(std::string_view key) {
 }
 
 void BTree::checkpoint() {
+  const std::unique_lock guard = lock();
   require_no_transaction();
   pool_.checkpoint();
 }
@@ -102,13 +120,16 @@ void BTree::require_no_transaction() const {
   if (in_transaction_) throw std::logic_error("a transaction is still open");
 }
 
-void BTree::commit() {
+// Returns the log position that has to be synced to make the commit safe. If nothing changed, that
+// still covers whatever the transaction has read.
+std::uint64_t BTree::commit() {
   if (pool_.has_changes()) {
     save_meta();
     pool_.commit();
   }
   committed_meta_ = meta_;
   in_transaction_ = false;
+  return pool_.log_position();
 }
 
 void BTree::rollback() noexcept {
@@ -157,7 +178,13 @@ PageId BTree::find_leaf(std::string_view key, std::vector<Step>* path) const {
   }
 }
 
+std::uint64_t BTree::size() const {
+  const std::unique_lock guard = lock();
+  return meta_.entries;
+}
+
 std::optional<std::string> BTree::get(std::string_view key) const {
+  const std::unique_lock guard = lock();
   const BufferPool::Page page = pool_.fetch(find_leaf(key));
   const NodeView leaf(page.data());
   const std::size_t i = leaf.lower_bound(key);
@@ -166,6 +193,7 @@ std::optional<std::string> BTree::get(std::string_view key) const {
 }
 
 void BTree::scan(std::string_view first_key, const Visitor& visit) const {
+  const std::unique_lock guard = lock();
   PageId id = find_leaf(first_key);
   std::size_t i = NodeView(pool_.fetch(id).data()).lower_bound(first_key);
   while (id != 0) {
@@ -427,6 +455,9 @@ class BTree::Checker {
   std::size_t height_ = 0;
 };
 
-BTree::Shape BTree::check() const { return Checker(*this).run(); }
+BTree::Shape BTree::check() const {
+  const std::unique_lock guard = lock();
+  return Checker(*this).run();
+}
 
 }  // namespace blackout

@@ -38,7 +38,7 @@ PageFile::PageFile(Directory& directory, std::string_view name, SavedPages recov
   // The pages were only collected above, because the log is not certain to be safe until it is
   // completely open. Writing them earlier would break rule 1.
   if (recovered.empty()) return;
-  for (auto& [id, page] : recovered) write(id, std::span(page).first<kPageSize>());
+  for (auto& [id, page] : recovered) write(id, std::span(page).first<kPageSize>(), log_position());
   checkpoint();
 }
 
@@ -50,7 +50,7 @@ void PageFile::read(PageId id, std::span<std::byte, kPageSize> page) const {
 }
 
 void PageFile::commit(const Pages& pages) {
-  if (failed_) throw std::logic_error("file failed earlier; open it again to recover");
+  require_healthy();
 
   std::vector<std::byte> record;
   record.reserve(pages.size() * (kIdSize + kPageSize));
@@ -59,16 +59,21 @@ void PageFile::commit(const Pages& pages) {
     record.insert(record.end(), page.begin(), page.end());
   }
   log_.append(record);
-  log_.sync();
 }
 
-void PageFile::write(PageId id, std::span<std::byte, kPageSize> page) {
+void PageFile::require_healthy() const {
+  if (failed_) throw std::runtime_error("file failed earlier; open it again to recover");
+  log_.require_healthy();
+}
+
+void PageFile::write(PageId id, std::span<std::byte, kPageSize> page, std::uint64_t log_position) {
+  log_.sync(log_position);
   write_u32(page.first<kChecksumSize>(), crc32c(page.subspan(kChecksumSize)));
   file_->write_at(position_of(id), page);
 }
 
 void PageFile::checkpoint() {
-  if (failed_) throw std::logic_error("file failed earlier; open it again to recover");
+  require_healthy();
   // If the sync fails, trying again could succeed even though pages were lost, and the log would be
   // cleared by mistake. Opening the file again is safe, because that writes every page again.
   failed_ = true;

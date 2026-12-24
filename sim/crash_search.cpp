@@ -177,11 +177,17 @@ struct TreeRun {
           next.erase(key);
         }
       }
-      if (work.below(5) > 0) {
+      const std::uint64_t choice = work.below(10);
+      if (choice < 5) {
         disk_.note("  commit " + describe(next));
         expected_.attempt(next);
         transaction.commit();
         expected_.confirm();
+      } else if (choice < 8) {
+        // Not confirmed yet, like the commit of a thread that is still waiting for the sync.
+        disk_.note("  commit without sync " + describe(next));
+        expected_.attempt(next);
+        transaction.commit_without_sync();
       } else {
         disk_.note("  undo a transaction");
       }

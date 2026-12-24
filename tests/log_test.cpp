@@ -67,6 +67,19 @@ TEST(LogTest, ClearRemovesAllRecords) {
   EXPECT_EQ(open(disk).recovered, Records{"new"});
 }
 
+// Otherwise sync() could mistake a new record for an old one that is already safe.
+TEST(LogTest, PositionsKeepGrowingAfterClear) {
+  const auto disk = disk_with(kRecords);
+  const OpenLog opened = open(disk);
+  const std::uint64_t before = opened.log->position();
+  opened.log->clear();
+  EXPECT_EQ(opened.log->position(), before);
+  opened.log->append(bytes("x"));
+  EXPECT_GT(opened.log->position(), before);
+  opened.log->sync();
+  EXPECT_FALSE(disk->unsynced_changes);
+}
+
 TEST(LogTest, RecoversRecordsInOrder) {
   const auto disk = disk_with(kRecords);
   EXPECT_EQ(open(disk).recovered, kRecords);
@@ -179,8 +192,8 @@ TEST(LogTest, StopsAfterAFailedWriteUntilReopened) {
   disk->fail_writes = true;
   EXPECT_THROW(opened.log->append(bytes("half written")), std::system_error);
   disk->fail_writes = false;
-  EXPECT_THROW(opened.log->append(bytes("later")), std::logic_error);
-  EXPECT_THROW(opened.log->sync(), std::logic_error);
+  EXPECT_THROW(opened.log->append(bytes("later")), std::runtime_error);
+  EXPECT_NO_THROW(opened.log->sync());  // Everything before the failure was already safe.
 
   const OpenLog reopened = open(disk);
   EXPECT_EQ(reopened.recovered, Records{"safe"});
@@ -194,8 +207,9 @@ TEST(LogTest, StopsAfterAFailedSync) {
   disk->fail_syncs = true;
   EXPECT_THROW(opened.log->sync(), std::system_error);
   disk->fail_syncs = false;
-  EXPECT_THROW(opened.log->sync(), std::logic_error);
-  EXPECT_THROW(opened.log->append(bytes("y")), std::logic_error);
+  EXPECT_THROW(opened.log->sync(), std::runtime_error);
+  EXPECT_THROW(opened.log->append(bytes("y")), std::runtime_error);
+  EXPECT_THROW(opened.log->clear(), std::runtime_error);
 }
 
 TEST(LogTest, LimitsRecordSize) {

@@ -3,9 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "buffer_pool.h"
@@ -21,7 +23,13 @@ namespace blackout {
 // Changes are made in transactions. After a power failure, a transaction is there completely or not
 // at all, and it is certainly there if commit() returned.
 //
-// Only one BTree may use a file at a time. Not safe to use from several threads at once.
+// Can be used from several threads. They take turns: only one can read or have an open transaction
+// at a time. But while a thread waits in commit() for the storage device, the others can go on, and
+// the commits they make in the meantime are then saved together.
+//
+// After a file error, every function throws std::runtime_error, because the data in memory may not
+// match what is on the disk. Open the tree again to recover. Only one BTree may use a file at a
+// time.
 class BTree {
  public:
   // The largest key and value together. A quarter of a page, so that a split always works.
@@ -47,27 +55,41 @@ class BTree {
     void put(std::string_view key, std::string_view value);
     bool remove(std::string_view key);  // Returns false if the key does not exist.
 
-    // When this returns, the changes are on the storage device. If it throws, they are undone here,
-    // but after a file error they may still appear when the tree is opened again.
+    // When this returns, the changes are on the storage device, and so is everything that the
+    // transaction read. If it throws std::length_error, the transaction was too large and nothing
+    // changed. After a file error, the changes may or may not be there when the tree is opened
+    // again.
     void commit();
+
+    // Like commit(), but does not wait for the storage device. The changes are safe once
+    // BTree::sync() returns for the returned position, or once any later commit() returns. Until
+    // then a power failure can undo them, but only together with everything committed after them.
+    std::uint64_t commit_without_sync();
 
    private:
     friend class BTree;
-    explicit Transaction(BTree& tree) : tree_(&tree) {}
+    Transaction(BTree& tree, std::unique_lock<std::recursive_mutex> lock)
+        : tree_(&tree), lock_(std::move(lock)) {}
     void require_usable() const;
 
     BTree* tree_;  // Null once committed.
+    std::unique_lock<std::recursive_mutex> lock_;
     bool failed_ = false;
   };
 
-  // Only one transaction can be open at a time. Until it ends, its changes are visible through the
-  // tree's reading functions.
+  // Waits until no other thread is using the tree. The thread that called begin() must also finish
+  // the transaction. In the meantime it can read the tree, including its own changes.
   Transaction begin();
+
+  // Waits until a commit_without_sync() is safe.
+  void sync(std::uint64_t position) { pool_.sync(position); }
 
   // One change in a transaction of its own.
   void put(std::string_view key, std::string_view value);
   bool remove(std::string_view key);
 
+  // Can return a change that another thread has just committed and is still waiting to save. To be
+  // sure that a value is safe, read it in a transaction and commit that.
   std::optional<std::string> get(std::string_view key) const;
 
   // Calls `visit` for each entry from `first_key` on, in key order, until it returns false. The
@@ -79,7 +101,7 @@ class BTree {
   // itself when needed. Closing the tree does not require it.
   void checkpoint();
 
-  std::uint64_t size() const { return meta_.entries; }
+  std::uint64_t size() const;
 
   struct Shape {
     std::size_t height = 0;  // 1 if the root is a leaf.
@@ -111,8 +133,9 @@ class BTree {
   void require_no_transaction() const;
   void put_entry(std::string_view key, std::string_view value);
   bool remove_entry(std::string_view key);
-  void commit();
+  std::uint64_t commit();
   void rollback() noexcept;
+  std::unique_lock<std::recursive_mutex> lock() const;
 
   PageId find_leaf(std::string_view key, std::vector<Step>* path = nullptr) const;
   void insert(std::vector<Step> path, PageId page, std::size_t position, std::string key,
@@ -123,6 +146,9 @@ class BTree {
   BufferPool::Page allocate_page();
   void free_page(BufferPool::Page page);
 
+  // Protects everything below. Not held while waiting for a commit to be saved. Recursive, so that
+  // a thread can read the tree during its own transaction.
+  mutable std::recursive_mutex mutex_;
   mutable BufferPool pool_;  // Reading can load pages, which does not change the tree.
   std::uint64_t log_limit_;
   Meta meta_;

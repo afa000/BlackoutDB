@@ -274,6 +274,28 @@ TEST(BTreeTest, DestroyingACommittedTransactionDoesNotUndoTheNextOne) {
   EXPECT_EQ(scan_from(*tree, ""), (Map{{"a", "1"}, {"b", "2"}}));
 }
 
+TEST(BTreeTest, CommitWithoutSyncIsSavedByALaterSync) {
+  const Disks disks;
+  const auto tree = open(disks);
+  BTree::Transaction first = tree->begin();
+  first.put("a", "1");
+  const std::uint64_t position = first.commit_without_sync();
+  EXPECT_TRUE(disks.log->unsynced_changes);
+  EXPECT_EQ(tree->get("a"), "1");
+  tree->sync(position);
+  EXPECT_FALSE(disks.log->unsynced_changes);
+
+  // Committing a transaction that only reads also saves what it could have read.
+  BTree::Transaction second = tree->begin();
+  second.put("b", "2");
+  second.commit_without_sync();
+  BTree::Transaction reader = tree->begin();
+  EXPECT_EQ(tree->get("b"), "2");
+  EXPECT_TRUE(disks.log->unsynced_changes);
+  reader.commit();
+  EXPECT_FALSE(disks.log->unsynced_changes);
+}
+
 TEST(BTreeTest, WritesNothingIfNothingChanged) {
   const Disks disks;
   const auto tree = open(disks);
@@ -340,18 +362,18 @@ TEST(BTreeTest, RefusesAndPreservesOtherFiles) {
   EXPECT_THROW(open(disks), std::runtime_error);
 }
 
-// If the log cannot be written, the change is undone in memory, and no later change is accepted.
-TEST(BTreeTest, UndoesAFailedCommit) {
+// If the log cannot be written, the tree cannot tell what is on the disk, so it stops working.
+TEST(BTreeTest, StopsAfterAFailedCommit) {
   for (const bool fail_write : {true, false}) {
     const Disks disks;
     const auto tree = open(disks);
     tree->put("a", "old");
     (fail_write ? disks.log->fail_writes : disks.log->fail_syncs) = true;
     EXPECT_THROW(tree->put("a", "new"), std::system_error);
-    EXPECT_EQ(tree->get("a"), "old");
     disks.log->fail_writes = disks.log->fail_syncs = false;
-    EXPECT_THROW(tree->put("a", "new"), std::logic_error);
-    EXPECT_EQ(tree->get("a"), "old");
+    EXPECT_THROW(tree->put("a", "new"), std::runtime_error);
+    EXPECT_THROW(tree->get("a"), std::runtime_error);
+    EXPECT_THROW(scan_from(*tree, ""), std::runtime_error);
 
     const auto reopened = open(disks);
     if (fail_write) {
@@ -371,8 +393,8 @@ TEST(BTreeTest, KeepsTheLogIfACheckpointFails) {
   disks.main->fail_syncs = true;
   EXPECT_THROW(tree->checkpoint(), std::system_error);
   disks.main->fail_syncs = false;
-  EXPECT_THROW(tree->checkpoint(), std::logic_error);
-  EXPECT_THROW(tree->put("b", "2"), std::logic_error);
+  EXPECT_THROW(tree->checkpoint(), std::runtime_error);
+  EXPECT_THROW(tree->put("b", "2"), std::runtime_error);
   EXPECT_EQ(disks.log->data, log);
 
   disks.main->data.clear();  // The failed sync lost everything.
